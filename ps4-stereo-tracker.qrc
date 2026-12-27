@@ -1,0 +1,11 @@
+<RCC>
+    <qresource prefix="/ps4-stereo">
+        <file alias="icon-16.png">ico_icons/1.ico</file>
+        <file alias="icon-20.png">ico_icons/2.ico</file>
+        <file alias="icon-24.png">ico_icons/3.ico</file>
+        <file alias="icon-32.png">ico_icons/4.ico</file>
+        <file alias="icon-48.png">ico_icons/5.ico</file>
+        <file alias="icon-64.png">ico_icons/6.ico</file>
+        <file alias="icon-256.png">ico_icons/7.ico</file>
+    </qresource>
+</RCC>
