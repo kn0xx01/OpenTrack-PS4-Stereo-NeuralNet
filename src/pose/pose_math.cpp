@@ -430,6 +430,52 @@ bool stereo_centre_residual_px(const EyeObservation& left,
     return true;
 }
 
+bool predict_other_eye_search_roi(const EyeObservation& source,
+                                  const Intrinsics& source_intrinsics,
+                                  const Intrinsics& target_intrinsics,
+                                  float baseline_mm,
+                                  bool source_is_left,
+                                  BoundingBoxF& search_roi)
+{
+    search_roi = {};
+    if (!source.valid || !(baseline_mm > 1.f)) return false;
+    if (source_intrinsics.width <= 0 || source_intrinsics.height <= 0 || target_intrinsics.width <= 0
+        || target_intrinsics.height <= 0)
+        return false;
+
+    const float fx_src = source_intrinsics.pixel_focal_x();
+    const float fy_src = source_intrinsics.pixel_focal_y();
+    if (!(fx_src > 1.f) || !(fy_src > 1.f)) return false;
+
+    const float raw_depth = monocular_depth_mm(source.half_size_pixels, source_intrinsics);
+    if (!(raw_depth > 1.f)) return false;
+    const float depth = std::clamp(raw_depth, kStereoMinDepthMm, kStereoMaxDepthMm);
+
+    const float x_src = (source.center_x - source_intrinsics.principal_x()) / fx_src * depth;
+    const float y_src = (source.center_y - source_intrinsics.principal_y()) / fy_src * depth;
+    const float x_tgt = source_is_left ? (x_src - baseline_mm) : (x_src + baseline_mm);
+
+    float pred_x = 0.f, pred_y = 0.f;
+    if (!project_to_pixel({ x_tgt, y_src, depth }, target_intrinsics, pred_x, pred_y)) return false;
+
+    const float tw = float(target_intrinsics.width);
+    const float th = float(target_intrinsics.height);
+    if (pred_x < -0.25f * tw || pred_x > 1.25f * tw || pred_y < -0.25f * th || pred_y > 1.25f * th) return false;
+
+    // ~2x zoom 4:3 search window around the epipolar prediction: wide enough
+    // for head-and-shoulders localizer context while doubling face resolution.
+    const float head_extent = !source.box.empty()
+        ? std::max(source.box.width, source.box.height)
+        : (2.f * source.half_size_pixels);
+    const float roi_w = std::clamp(std::max(head_extent * 2.8f, tw * 0.45f), tw * 0.35f, tw * 0.65f);
+    const float roi_h = std::min(th, roi_w * 0.75f);
+
+    const float rx = std::clamp(pred_x - 0.5f * roi_w, 0.f, std::max(0.f, tw - roi_w));
+    const float ry = std::clamp(pred_y - 0.5f * roi_h, 0.f, std::max(0.f, th - roi_h));
+    search_roi = { rx, ry, roi_w, roi_h };
+    return !search_roi.empty();
+}
+
 bool fuse_eyes(const EyeObservation& left,
                const EyeObservation& right,
                const Intrinsics& left_intrinsics,
@@ -470,6 +516,21 @@ bool fuse_eyes(const EyeObservation& left,
     // single-eye fallbacks when sitting close (~400-450 mm). Across
     // [kRotationRampStartDeg, kRotationRampEndDeg] the non-preferred eye fades
     // out smoothly instead of snapping at a hard threshold.
+    const bool have_rot_unc =
+        has_left && has_right && left.rot_uncertainty_deg > 1e-4f && right.rot_uncertainty_deg > 1e-4f;
+    auto pick_preferred_eye = [&]() -> int {
+        if (have_rot_unc)
+        {
+            // Prefer the lower-uncertainty eye immediately (instead of waiting
+            // for the periodic localizer score refresh), with a proportional
+            // 10% hysteresis margin so close estimates never chatter.
+            const float eff_l = (left.score > 0.f ? left.score : 1.f) / std::max(0.5f, left.rot_uncertainty_deg);
+            const float eff_r = (right.score > 0.f ? right.score : 1.f) / std::max(0.5f, right.rot_uncertainty_deg);
+            return choose_single_eye(eff_l, eff_r, kPreferenceMargin * std::max(eff_l, eff_r), state);
+        }
+        return choose_single_eye(left.score, right.score, kPreferenceMargin, state);
+    };
+
     float left_rot_fade = 1.f;
     float right_rot_fade = 1.f;
     if (has_left && has_right)
@@ -480,7 +541,7 @@ bool fuse_eyes(const EyeObservation& left,
         diagnostics.rotation_delta_deg = std::min(raw_delta, corrected_delta);
         if (diagnostics.rotation_delta_deg >= kRotationRampEndDeg)
         {
-            if (choose_single_eye(left.score, right.score, kPreferenceMargin, state) == 1)
+            if (pick_preferred_eye() == 1)
                 has_left = false;
             else
                 has_right = false;
@@ -490,34 +551,115 @@ bool fuse_eyes(const EyeObservation& left,
             const float fade = 1.f
                 - (diagnostics.rotation_delta_deg - kRotationRampStartDeg)
                       / (kRotationRampEndDeg - kRotationRampStartDeg);
-            if (choose_single_eye(left.score, right.score, kPreferenceMargin, state) == 1)
+            if (pick_preferred_eye() == 1)
                 left_rot_fade = fade;
             else
                 right_rot_fade = fade;
         }
     }
 
-    // Relative trust per eye based on detection score, box visibility, and any
-    // smooth rotation-disagreement fade. When scores are equal (or unset) and
-    // orientations agree, both eyes receive equal 50/50 weight.
-    const float q_left = has_left
+    // Per-eye base trust from localizer score and box visibility.
+    const float base_left = has_left
         ? std::max(0.05f, (left.score > 0.f ? left.score : 1.f) * std::clamp(left.visibility, 0.1f, 1.f))
-              * left_rot_fade
         : 0.f;
-    const float q_right = has_right
+    const float base_right = has_right
         ? std::max(0.05f, (right.score > 0.f ? right.score : 1.f) * std::clamp(right.visibility, 0.1f, 1.f))
-              * right_rot_fade
         : 0.f;
-    const float q_sum = q_left + q_right;
-    const float w_left = q_sum > 0.f ? q_left / q_sum : 0.f;
-    const float w_right = q_sum > 0.f ? q_right / q_sum : 0.f;
+
+    // Precision-weighted rotation trust (inverse variance 1 / (sigma^2 + floor))
+    // when the pose model exposes per-frame rotaxis_scales_tril.
+    const bool use_rot_unc =
+        has_left && has_right && left.rot_uncertainty_deg > 1e-4f && right.rot_uncertainty_deg > 1e-4f;
+    constexpr float kRotVarFloor = 0.25f; // (0.5 deg)^2 floor
+    const float q_rot_left = base_left * left_rot_fade
+        * (use_rot_unc ? 1.f / (left.rot_uncertainty_deg * left.rot_uncertainty_deg + kRotVarFloor) : 1.f);
+    const float q_rot_right = base_right * right_rot_fade
+        * (use_rot_unc ? 1.f / (right.rot_uncertainty_deg * right.rot_uncertainty_deg + kRotVarFloor) : 1.f);
+    const float q_rot_sum = q_rot_left + q_rot_right;
+    const float target_w_rot_right = q_rot_sum > 0.f ? q_rot_right / q_rot_sum : 0.f;
+
+    // Precision-weighted position & head-size trust from pos_size_scales_tril.
+    const bool use_pos_unc =
+        has_left && has_right && left.pos_uncertainty_px > 1e-4f && right.pos_uncertainty_px > 1e-4f;
+    const bool use_size_unc =
+        has_left && has_right && left.size_uncertainty_px > 1e-4f && right.size_uncertainty_px > 1e-4f;
+    constexpr float kPxVarFloor = 1.f; // (1 px)^2 floor
+
+    const float q_pos_left =
+        base_left * (use_pos_unc ? 1.f / (left.pos_uncertainty_px * left.pos_uncertainty_px + kPxVarFloor) : 1.f);
+    const float q_pos_right =
+        base_right * (use_pos_unc ? 1.f / (right.pos_uncertainty_px * right.pos_uncertainty_px + kPxVarFloor) : 1.f);
+    const float q_pos_sum = q_pos_left + q_pos_right;
+    const float target_w_pos_right = q_pos_sum > 0.f ? q_pos_right / q_pos_sum : 0.f;
+
+    const float q_size_left = use_size_unc
+        ? base_left / (left.size_uncertainty_px * left.size_uncertainty_px + kPxVarFloor)
+        : q_pos_left;
+    const float q_size_right = use_size_unc
+        ? base_right / (right.size_uncertainty_px * right.size_uncertainty_px + kPxVarFloor)
+        : q_pos_right;
+    const float q_size_sum = q_size_left + q_size_right;
+    const float target_w_size_right = q_size_sum > 0.f ? q_size_right / q_size_sum : 0.f;
+
+    // Temporally smooth the left/right blend weights across frames so noisy
+    // per-frame uncertainty cannot bounce yaw between the two lenses at rest,
+    // and an eye returning after a brief dropout eases back in without popping.
+    float w_rot_right = target_w_rot_right;
+    float w_pos_right = target_w_pos_right;
+    float w_size_right = target_w_size_right;
+    if (has_left && has_right)
+    {
+        if (!state.weights_initialized)
+        {
+            state.smooth_w_rot_right = target_w_rot_right;
+            state.smooth_w_pos_right = target_w_pos_right;
+            state.smooth_w_size_right = target_w_size_right;
+            state.weights_initialized = true;
+        }
+        else
+        {
+            const float rot_alpha = diagnostics.rotation_delta_deg > kRotationRampStartDeg ? 0.35f : 0.12f;
+            constexpr float pos_alpha = 0.12f;
+            state.smooth_w_rot_right += rot_alpha * (target_w_rot_right - state.smooth_w_rot_right);
+            state.smooth_w_pos_right += pos_alpha * (target_w_pos_right - state.smooth_w_pos_right);
+            state.smooth_w_size_right += pos_alpha * (target_w_size_right - state.smooth_w_size_right);
+        }
+        w_rot_right = std::clamp(state.smooth_w_rot_right, 0.f, 1.f);
+        w_pos_right = std::clamp(state.smooth_w_pos_right, 0.f, 1.f);
+        w_size_right = std::clamp(state.smooth_w_size_right, 0.f, 1.f);
+    }
+    else
+    {
+        const float single_right = has_right ? 1.f : 0.f;
+        state.smooth_w_rot_right = single_right;
+        state.smooth_w_pos_right = single_right;
+        state.smooth_w_size_right = single_right;
+        state.weights_initialized = true;
+        w_rot_right = single_right;
+        w_pos_right = single_right;
+        w_size_right = single_right;
+    }
+    const float w_pos_left = 1.f - w_pos_right;
+    const float w_size_left = 1.f - w_size_right;
+
+    diagnostics.uncertainty_used = use_rot_unc || use_pos_unc || use_size_unc;
+    if (use_rot_unc)
+    {
+        const float inv_var = 1.f / (left.rot_uncertainty_deg * left.rot_uncertainty_deg)
+            + 1.f / (right.rot_uncertainty_deg * right.rot_uncertainty_deg);
+        diagnostics.rot_uncertainty_deg = inv_var > 0.f ? 1.f / std::sqrt(inv_var) : 0.f;
+    }
+    else if (has_left && left.rot_uncertainty_deg > 0.f)
+        diagnostics.rot_uncertainty_deg = left.rot_uncertainty_deg;
+    else if (has_right && right.rot_uncertainty_deg > 0.f)
+        diagnostics.rot_uncertainty_deg = right.rot_uncertainty_deg;
 
     const float depth_left = has_left ? monocular_depth_mm(left.half_size_pixels, left_intrinsics) : 0.f;
     const float depth_right = has_right ? monocular_depth_mm(right.half_size_pixels, right_intrinsics) : 0.f;
     diagnostics.depth_left_mm = depth_left;
     diagnostics.depth_right_mm = depth_right;
 
-    const float depth_mono = (has_left && has_right) ? (w_left * depth_left + w_right * depth_right)
+    const float depth_mono = (has_left && has_right) ? (w_size_left * depth_left + w_size_right * depth_right)
                                                      : (has_left ? depth_left : depth_right);
     if (!(depth_mono > 1.f)) return false;
 
@@ -560,6 +702,17 @@ bool fuse_eyes(const EyeObservation& left,
                 const float relative_error = std::fabs(depth_stereo - depth_mono) / depth_mono;
                 ramp = 1.f - std::clamp((relative_error - kAgreementTrusted) / (kAgreementRejected - kAgreementTrusted),
                                         0.f, 1.f);
+
+                // Also attenuate stereo disparity weight when model center
+                // uncertainty is large relative to the measured disparity.
+                if (use_pos_unc)
+                {
+                    const float disp_sigma = std::sqrt(left.pos_uncertainty_px * left.pos_uncertainty_px
+                                                       + right.pos_uncertainty_px * right.pos_uncertainty_px);
+                    const float rel_sigma = disp_sigma / disparity;
+                    const float disp_trust = 1.f - std::clamp((rel_sigma - 0.15f) / (0.50f - 0.15f), 0.f, 1.f);
+                    ramp *= disp_trust;
+                }
             }
         }
     }
@@ -573,23 +726,23 @@ bool fuse_eyes(const EyeObservation& left,
     float y = 0.f;
     if (has_left)
     {
-        x += w_left * ((left.center_x - left_intrinsics.principal_x()) / left_intrinsics.pixel_focal_x() * depth);
-        y += w_left * ((left.center_y - left_intrinsics.principal_y()) / left_intrinsics.pixel_focal_y() * depth);
+        x += w_pos_left * ((left.center_x - left_intrinsics.principal_x()) / left_intrinsics.pixel_focal_x() * depth);
+        y += w_pos_left * ((left.center_y - left_intrinsics.principal_y()) / left_intrinsics.pixel_focal_y() * depth);
     }
     if (has_right)
     {
         // The right eye sits baseline_mm to the right of the left one.
-        x += w_right * ((right.center_x - right_intrinsics.principal_x()) / right_intrinsics.pixel_focal_x() * depth
-                        + baseline_mm);
-        y += w_right * ((right.center_y - right_intrinsics.principal_y()) / right_intrinsics.pixel_focal_y() * depth);
+        x += w_pos_right * ((right.center_x - right_intrinsics.principal_x()) / right_intrinsics.pixel_focal_x() * depth
+                            + baseline_mm);
+        y += w_pos_right * ((right.center_y - right_intrinsics.principal_y()) / right_intrinsics.pixel_focal_y() * depth);
     }
 
     pose.position_camera_mm = { x, y, depth };
 
-    // Confidence-weighted blend of both eyes averages out independent noise
-    // while favoring the better-scoring / less-clipped view.
+    // Precision-weighted blend of both eyes averages out independent noise
+    // while favoring the lower-uncertainty, better-visible view.
     if (has_left && has_right)
-        pose.rotation = quat_slerp(rot_left, rot_right, w_right);
+        pose.rotation = quat_slerp(rot_left, rot_right, w_rot_right);
     else if (has_left)
         pose.rotation = rot_left;
     else
@@ -608,6 +761,7 @@ void PoseFilter::reset()
     slow_ = {};
     smoothed_alpha_linear_ = 0.f;
     smoothed_alpha_angular_ = 0.f;
+    baseline_rot_unc_ = 0.f;
 }
 
 FusedPose PoseFilter::update(const FusedPose& input, float dt_s, const PoseFilterSettings& settings)
@@ -627,6 +781,9 @@ FusedPose PoseFilter::update(const FusedPose& input, float dt_s, const PoseFilte
         slow_started_ = true;
         smoothed_alpha_linear_ = 0.f;
         smoothed_alpha_angular_ = 0.f;
+        baseline_rot_unc_ = settings.measurement_rot_uncertainty_deg > 1e-4f
+            ? settings.measurement_rot_uncertainty_deg
+            : 0.f;
         return input;
     }
 
@@ -724,10 +881,38 @@ FusedPose PoseFilter::update(const FusedPose& input, float dt_s, const PoseFilte
 
     // Built-in micro-deadband (0.04 deg / 0.15 mm) attenuates sub-pixel noise at
     // rest so external filters like Accela can be turned off.
-    const float alpha_lin = step_length < 0.15f ? smoothed_alpha_linear_ * (step_length / 0.15f)
-                                                : smoothed_alpha_linear_;
-    const float alpha_ang = measurement_angle < 0.04f ? smoothed_alpha_angular_ * (measurement_angle / 0.04f)
-                                                      : smoothed_alpha_angular_;
+    float alpha_lin = step_length < 0.15f ? smoothed_alpha_linear_ * (step_length / 0.15f)
+                                          : smoothed_alpha_linear_;
+    float alpha_ang = measurement_angle < 0.04f ? smoothed_alpha_angular_ * (measurement_angle / 0.04f)
+                                                : smoothed_alpha_angular_;
+
+    // Uncertainty-aware spike damping: frames whose model angular uncertainty
+    // spikes well above the slow running baseline (> 1.25x) attenuate Pole 1
+    // trust smoothly so blurry/profile frames cannot jerk the pose, while crisp
+    // frames run at full speed with zero added lag.
+    if (settings.measurement_rot_uncertainty_deg > 1e-4f)
+    {
+        const float meas_unc = settings.measurement_rot_uncertainty_deg;
+        if (!(baseline_rot_unc_ > 1e-4f))
+        {
+            baseline_rot_unc_ = meas_unc;
+        }
+        else
+        {
+            const float ratio = meas_unc / std::max(0.5f, baseline_rot_unc_);
+            if (ratio > 1.25f)
+            {
+                const float inv = 1.25f / ratio;
+                const float trust_ang = std::clamp(inv * inv, 0.20f, 1.0f);
+                const float trust_lin = std::clamp(inv, 0.35f, 1.0f);
+                alpha_ang *= trust_ang;
+                alpha_lin *= trust_lin;
+            }
+            const float clamped_for_base = std::min(meas_unc, 2.5f * baseline_rot_unc_);
+            const float base_alpha = std::clamp(0.5f * dt, 0.002f, 0.05f);
+            baseline_rot_unc_ += base_alpha * (clamped_for_base - baseline_rot_unc_);
+        }
+    }
 
     // Pole 1
     stage1_.rotation = quat_slerp(stage1_.rotation, target_rotation, alpha_ang);

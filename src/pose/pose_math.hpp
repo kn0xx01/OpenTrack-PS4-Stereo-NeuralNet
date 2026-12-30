@@ -176,6 +176,12 @@ struct EyeObservation
     // True when this observation is a carried-over previous frame during a brief
     // single-eye pose failure rather than a fresh measurement.
     bool held = false;
+    // Per-frame model uncertainty (from rotaxis_scales_tril and
+    // pos_size_scales_tril when provided by the pose network). Zero means
+    // unavailable, in which case fusion falls back to score * visibility.
+    float rot_uncertainty_deg = 0.f;
+    float pos_uncertainty_px = 0.f;
+    float size_uncertainty_px = 0.f;
     // Refined head rectangle, in pixels, used to steer the next frame.
     BoundingBoxF box;
 };
@@ -197,9 +203,22 @@ struct FusionDiagnostics
     // the other eye reports.
     float stereo_residual_px = 0.f;
     float rotation_delta_deg = 0.f;
+    float rot_uncertainty_deg = 0.f;
     bool stereo_used = false;
+    bool uncertainty_used = false;
     bool eye_order_suspect = false;
 };
+
+// Projects an actively tracked eye's 3D head estimate into the other eye of a
+// horizontal stereo pair and computes a ~2x smart-zoom 4:3 search ROI inside
+// the target eye for fast localizer recovery. `source_is_left` is true when
+// projecting left -> right, false when projecting right -> left.
+bool predict_other_eye_search_roi(const EyeObservation& source,
+                                  const Intrinsics& source_intrinsics,
+                                  const Intrinsics& target_intrinsics,
+                                  float baseline_mm,
+                                  bool source_is_left,
+                                  BoundingBoxF& search_roi);
 
 // Pixel distance between the head centre the left view implies and the centre
 // the right view reports, averaged with the same test the other way round so
@@ -214,13 +233,18 @@ bool stereo_centre_residual_px(const EyeObservation& left,
                                float baseline_mm,
                                float& residual_px);
 
-// Which eye the fusion kept when the pair disagreed. The choice has to survive
-// into the next frame: with two close scores a fresh decision every frame would
-// alternate between two estimates far apart and jolt the view.
+// Which eye the fusion kept when the pair disagreed, plus temporally smoothed
+// eye-blend weights so noisy frame-to-frame uncertainty cannot bounce the pose
+// between the two eyes' slight static offset and a recovered eye eases back in
+// smoothly instead of popping.
 struct StereoFusionState
 {
     // 0 left, 1 right, -1 no choice yet.
     int preferred_eye = -1;
+    bool weights_initialized = false;
+    float smooth_w_rot_right = 0.5f;
+    float smooth_w_pos_right = 0.5f;
+    float smooth_w_size_right = 0.5f;
 };
 
 // Picks the eye to use alone and remembers it. The eye already in use keeps its
@@ -288,6 +312,10 @@ struct PoseFilterSettings
     // Zero disables the limit.
     float max_linear_speed_mm_s = 1500.f;
     float max_angular_speed_deg_s = 600.f;
+    // Per-frame angular uncertainty from the pose model (degrees). When > 0,
+    // frames significantly noisier than the running baseline attenuate their
+    // filter gain automatically with zero added lag on crisp frames.
+    float measurement_rot_uncertainty_deg = 0.f;
 };
 
 class PoseFilter
@@ -311,6 +339,9 @@ private:
     bool slow_started_ = false;
     float smoothed_alpha_linear_ = 0.f;
     float smoothed_alpha_angular_ = 0.f;
+    // Slow running baseline of measurement_rot_uncertainty_deg so spike
+    // attenuation self-calibrates across models, stereo vs. mono, and lighting.
+    float baseline_rot_unc_ = 0.f;
 };
 
 struct PoseEuler
