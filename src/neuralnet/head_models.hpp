@@ -29,6 +29,11 @@ public:
     // false when the model is not loaded or rejected the frame.
     bool run(const ImageView& image, float& score, BoundingBoxF& box, std::string& error);
 
+    // Runs the localizer on a cropped search sub-window of `image` (smart-zoom
+    // epipolar recovery) and maps the detected box back into `image` pixels.
+    bool run_roi(const ImageView& image, const BoundingBoxF& search_roi, float& score, BoundingBoxF& box,
+                 std::string& error);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

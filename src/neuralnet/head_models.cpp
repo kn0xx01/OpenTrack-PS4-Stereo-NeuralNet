@@ -292,6 +292,9 @@ struct HeadLocalizer::Impl
     Model model;
     GrayImage scaled;
     std::string input_name;
+    // Temporally smoothed low-light gain for the localizer input. Stays 1.0 on
+    // well-lit frames (q90 >= 120) so normal lighting is untouched.
+    float smoothed_gain = -1.f;
 };
 
 HeadLocalizer::HeadLocalizer() = default;
@@ -334,10 +337,53 @@ bool HeadLocalizer::run(const ImageView& image, float& score, BoundingBoxF& box,
 
     const size_t count = size_t(input_width) * size_t(input_height);
     if (impl_->model.input.size() != count) return false;
-    if (!resize_area_to_float(image, impl_->model.input.data(), input_width, input_height, 1.f / 255.f, -0.5f))
+    // Scale into [0, 1] first so we can measure 90th-percentile brightness on
+    // the compact 288x224 input and apply a gated low-light lift when dim.
+    float* dst = impl_->model.input.data();
+    if (!resize_area_to_float(image, dst, input_width, input_height, 1.f / 255.f, 0.f))
     {
         error = "could not scale the eye image for the localizer.";
         return false;
+    }
+
+    int hist[256] = {};
+    for (size_t i = 0; i < count; ++i)
+    {
+        const int bin = std::clamp(int(dst[i] * 255.f + 0.5f), 0, 255);
+        ++hist[bin];
+    }
+    const int target_count = int(float(count) * 0.90f);
+    int accum = 0;
+    int q90 = 255;
+    for (int level = 0; level < 256; ++level)
+    {
+        accum += hist[level];
+        if (accum > target_count)
+        {
+            q90 = level;
+            break;
+        }
+    }
+
+    // Well-lit images (q90 >= 120) pass through with gain = 1.0 unchanged.
+    // Dark frames are smoothly lifted up to 3.0x so the localizer acquires
+    // reliably in dim rooms without flickering between frames.
+    const float desired_gain = q90 < 120 ? std::clamp(120.f / std::max(16.f, float(q90)), 1.f, 3.0f) : 1.f;
+    if (impl_->smoothed_gain < 0.f)
+        impl_->smoothed_gain = desired_gain;
+    else
+        impl_->smoothed_gain += 0.25f * (desired_gain - impl_->smoothed_gain);
+
+    const float gain = impl_->smoothed_gain > 1.01f ? impl_->smoothed_gain : 1.f;
+    if (gain > 1.f)
+    {
+        for (size_t i = 0; i < count; ++i)
+            dst[i] = std::min(1.f, dst[i] * gain) - 0.5f;
+    }
+    else
+    {
+        for (size_t i = 0; i < count; ++i)
+            dst[i] -= 0.5f;
     }
 
     try
@@ -361,6 +407,31 @@ bool HeadLocalizer::run(const ImageView& image, float& score, BoundingBoxF& box,
 
     score = sigmoid(result[0]);
     box = { x0, y0, x1 - x0, y1 - y0 };
+    return true;
+}
+
+bool HeadLocalizer::run_roi(const ImageView& image, const BoundingBoxF& search_roi, float& score, BoundingBoxF& box,
+                            std::string& error)
+{
+    score = 0.f;
+    box = {};
+    if (!image.valid() || search_roi.empty()) return false;
+
+    const int rx = std::clamp(int(std::floor(search_roi.x)), 0, std::max(0, image.width - 16));
+    const int ry = std::clamp(int(std::floor(search_roi.y)), 0, std::max(0, image.height - 16));
+    const int rw = std::clamp(int(std::ceil(search_roi.x + search_roi.width)) - rx, 16, image.width - rx);
+    const int rh = std::clamp(int(std::ceil(search_roi.y + search_roi.height)) - ry, 16, image.height - ry);
+
+    const ImageView sub = image.subview(rx, ry, rw, rh);
+    if (!sub.valid()) return false;
+
+    BoundingBoxF local_box;
+    if (!run(sub, score, local_box, error)) return false;
+
+    box.x = local_box.x + float(rx);
+    box.y = local_box.y + float(ry);
+    box.width = local_box.width;
+    box.height = local_box.height;
     return true;
 }
 
@@ -423,56 +494,18 @@ bool HeadPoseEstimator::run(const ImageView& image, const BoundingBoxF& box, Eye
     if (input_width <= 0 || input_height <= 0) return false;
 
     // Square patch around the detected head, slightly enlarged like
-    // tracker-neuralnet does before feeding the pose network.
-    const int patch_size = int(std::max(box.width, box.height) * 1.05f);
-    if (patch_size < 8) return false;
+    // tracker-neuralnet does before feeding the pose network. Keeping both the
+    // patch size and origin in continuous floating-point pixels removes 1-pixel
+    // crop-grid snaps during slow tilts and leans.
+    const float patch_size = std::max(box.width, box.height) * 1.05f;
+    if (!(patch_size >= 8.f)) return false;
 
     const float center_x = std::clamp(box.center_x(), 0.f, float(image.width));
     const float center_y = std::clamp(box.center_y(), 0.f, float(image.height));
+    const float origin_x = center_x - 0.5f * patch_size;
+    const float origin_y = center_y - 0.5f * patch_size;
 
-    // The patch is reduced to the model input anyway, so sampling it at working
-    // resolution and scaling afterwards is a second pass over the same pixels.
-    // An axis aligned region feeds the area filter straight away; rounding the
-    // origin moves the patch by at most half a working pixel, which is a fifth of
-    // an input pixel.
-    const int origin_x = int(std::lround(center_x - 0.5f * float(patch_size)));
-    const int origin_y = int(std::lround(center_y - 0.5f * float(patch_size)));
-
-    ImageView region = image;
-    if (origin_x >= 0 && origin_y >= 0 && origin_x + patch_size <= image.width
-        && origin_y + patch_size <= image.height)
-    {
-        region.data = image.data + size_t(origin_y) * size_t(image.row_bytes())
-            + size_t(origin_x) * size_t(image.channels) * size_t(image.channel_size);
-        region.width = patch_size;
-        region.height = patch_size;
-        region.stride = image.row_bytes();
-    }
-    else
-    {
-        // Border-replicated square patch: clamping the rectangle size would
-        // distort aspect ratio and shift the head centre when pitching up near
-        // the top of the frame.
-        impl_->patch.allocate(patch_size, patch_size);
-        if (impl_->patch.empty()) return false;
-        const int row_bytes = image.row_bytes();
-        const int max_x = image.width - 1;
-        const int max_y = image.height - 1;
-        for (int py = 0; py < patch_size; ++py)
-        {
-            const int sy = std::clamp(origin_y + py, 0, max_y);
-            const uint8_t* src_row = image.data + size_t(sy) * size_t(row_bytes);
-            uint8_t* dst_row = impl_->patch.row(py);
-            for (int px = 0; px < patch_size; ++px)
-            {
-                const int sx = std::clamp(origin_x + px, 0, max_x);
-                dst_row[px] = src_row[sx];
-            }
-        }
-        region = view_of(impl_->patch);
-    }
-
-    resize_area(region, impl_->scaled, input_width, input_height);
+    resize_area_roi(image, origin_x, origin_y, patch_size, patch_size, impl_->scaled, input_width, input_height);
     if (impl_->scaled.empty()) return false;
 
     if (size_t(input_width) * size_t(input_height) != impl_->model.input.size())
@@ -513,12 +546,62 @@ bool HeadPoseEstimator::run(const ImageView& image, const BoundingBoxF& box, Eye
     const float* box_out = impl_->model.output("box");
     if (!pos_size || !quat || !box_out) return false;
 
-    const float half_patch = 0.5f * float(patch_size);
+    const float half_patch = 0.5f * patch_size;
     const float scale = half_patch;
 
     observation.center_x = center_x + scale * pos_size[0];
     observation.center_y = center_y + scale * pos_size[1];
     observation.half_size_pixels = scale * pos_size[2];
+
+    // Extract per-frame model uncertainty when the model exposes it
+    // (head-pose-0.4-*.onnx outputs lower-triangular Cholesky factors).
+    const float* rot_tril = impl_->model.output("rotaxis_scales_tril");
+    if (!rot_tril) rot_tril = impl_->model.output("rotaxis_std");
+    if (rot_tril)
+    {
+        const int idx = impl_->model.output_index("rotaxis_scales_tril") >= 0
+            ? impl_->model.output_index("rotaxis_scales_tril")
+            : impl_->model.output_index("rotaxis_std");
+        if (idx >= 0 && impl_->model.output_buffers[size_t(idx)].size() >= 9)
+        {
+            float trace_var = 0.f;
+            for (int i = 0; i < 9; ++i) trace_var += rot_tril[i] * rot_tril[i];
+            if (std::isfinite(trace_var) && trace_var > 0.f)
+            {
+                constexpr float rad_to_deg = 180.f / 3.14159265358979323846f;
+                observation.rot_uncertainty_deg = std::sqrt(trace_var / 3.f) * rad_to_deg;
+            }
+        }
+    }
+
+    const int pos_tril_idx = impl_->model.output_index("pos_size_scales_tril");
+    if (pos_tril_idx >= 0 && impl_->model.output_buffers[size_t(pos_tril_idx)].size() >= 9)
+    {
+        const float* p = impl_->model.output_buffers[size_t(pos_tril_idx)].data();
+        const float var_x = (scale * p[0]) * (scale * p[0]);
+        const float var_y = (scale * p[3]) * (scale * p[3]) + (scale * p[4]) * (scale * p[4]);
+        const float var_s =
+            (scale * p[6]) * (scale * p[6]) + (scale * p[7]) * (scale * p[7]) + (scale * p[8]) * (scale * p[8]);
+        if (std::isfinite(var_x) && std::isfinite(var_y) && var_x + var_y > 0.f)
+            observation.pos_uncertainty_px = std::sqrt(0.5f * (var_x + var_y));
+        if (std::isfinite(var_s) && var_s > 0.f) observation.size_uncertainty_px = std::sqrt(var_s);
+    }
+    else
+    {
+        const int pos_std_idx = impl_->model.output_index("pos_size_scales") >= 0
+            ? impl_->model.output_index("pos_size_scales")
+            : impl_->model.output_index("pos_size_std");
+        if (pos_std_idx >= 0 && impl_->model.output_buffers[size_t(pos_std_idx)].size() >= 3)
+        {
+            const float* p = impl_->model.output_buffers[size_t(pos_std_idx)].data();
+            const float sx = scale * p[0];
+            const float sy = scale * p[1];
+            const float ss = scale * p[2];
+            if (std::isfinite(sx) && std::isfinite(sy) && sx * sx + sy * sy > 0.f)
+                observation.pos_uncertainty_px = std::sqrt(0.5f * (sx * sx + sy * sy));
+            if (std::isfinite(ss) && ss > 0.f) observation.size_uncertainty_px = std::fabs(ss);
+        }
+    }
 
     // The model stores quaternions as (x, y, z, w).
     observation.rotation_image = quat_normalized({ quat[3], quat[0], quat[1], quat[2] });
