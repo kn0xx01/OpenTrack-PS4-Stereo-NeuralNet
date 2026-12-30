@@ -278,6 +278,157 @@ void resize_area(const ImageView& source, GrayImage& destination, int width, int
     }
 }
 
+void resize_area_roi(const ImageView& source, float x0, float y0, float roi_w, float roi_h,
+                     GrayImage& destination, int width, int height)
+{
+    destination.set_empty();
+    if (!source.valid() || source.channels != 1 || !(roi_w > 0.f) || !(roi_h > 0.f) || width <= 0 || height <= 0)
+        return;
+
+    destination.allocate(width, height);
+
+    const double scale_x = double(roi_w) / double(width);
+    const double scale_y = double(roi_h) / double(height);
+    const bool shrink = double(width) <= double(roi_w) && double(height) <= double(roi_h);
+
+    if (!shrink)
+    {
+        for (int y = 0; y < height; ++y)
+        {
+            const float sy = float(double(y0) + (double(y) + 0.5) * scale_y - 0.5);
+            uint8_t* out = destination.row(y);
+            for (int x = 0; x < width; ++x)
+            {
+                const float sx = float(double(x0) + (double(x) + 0.5) * scale_x - 0.5);
+                out[x] = saturate_u8(sample_bilinear(source, sx, sy));
+            }
+        }
+        return;
+    }
+
+    struct Column
+    {
+        int begin;
+        int count;
+        float inv_weight;
+        size_t offset;
+    };
+
+    static thread_local std::vector<Column> columns;
+    static thread_local std::vector<int> src_indices;
+    static thread_local std::vector<float> weights;
+    static thread_local std::vector<float> accumulated;
+
+    columns.resize(size_t(width));
+    weights.clear();
+    const size_t approx = size_t(width) * (size_t(std::ceil(scale_x)) + 2);
+    weights.reserve(approx);
+
+    const int max_x = source.width - 1;
+    const int max_y = source.height - 1;
+    const bool interior_x = x0 >= 0.f && (double(x0) + double(roi_w)) <= double(source.width);
+    if (!interior_x)
+    {
+        src_indices.clear();
+        src_indices.reserve(approx);
+    }
+
+    for (int x = 0; x < width; ++x)
+    {
+        const double sx0 = double(x0) + double(x) * scale_x;
+        const double sx1 = double(x0) + double(x + 1) * scale_x;
+        const int ix0 = int(std::floor(sx0));
+        const int ix1 = std::max(ix0 + 1, int(std::ceil(sx1)));
+
+        const int clamped_begin = std::clamp(ix0, 0, max_x);
+        const int clamped_end = interior_x ? std::min(ix1, source.width) : ix1;
+        Column col{ clamped_begin, std::max(1, clamped_end - (interior_x ? clamped_begin : ix0)), 0.f, weights.size() };
+        float weight = 0.f;
+        if (interior_x)
+        {
+            for (int ix = clamped_begin; ix < clamped_begin + col.count; ++ix)
+            {
+                const float wx = float(std::min(sx1, double(ix + 1)) - std::max(sx0, double(ix)));
+                weights.push_back(wx);
+                weight += wx;
+            }
+        }
+        else
+        {
+            for (int ix = ix0; ix < ix1; ++ix)
+            {
+                const float wx = float(std::min(sx1, double(ix + 1)) - std::max(sx0, double(ix)));
+                src_indices.push_back(std::clamp(ix, 0, max_x));
+                weights.push_back(wx);
+                weight += wx;
+            }
+        }
+        col.inv_weight = weight > 0.f ? 1.f / weight : 0.f;
+        columns[size_t(x)] = col;
+    }
+
+    accumulated.resize(size_t(width));
+    const Column* cols = columns.data();
+    const int* all_indices = interior_x ? nullptr : src_indices.data();
+    const float* all_weights = weights.data();
+    float* acc = accumulated.data();
+    const size_t row_stride = size_t(source.row_bytes());
+
+    for (int y = 0; y < height; ++y)
+    {
+        const double sy0 = double(y0) + double(y) * scale_y;
+        const double sy1 = double(y0) + double(y + 1) * scale_y;
+        const int iy0 = int(std::floor(sy0));
+        const int iy1 = std::max(iy0 + 1, int(std::ceil(sy1)));
+
+        std::fill(acc, acc + width, 0.f);
+        float total_weight = 0.f;
+
+        for (int iy = iy0; iy < iy1; ++iy)
+        {
+            const float wy = float(std::min(sy1, double(iy + 1)) - std::max(sy0, double(iy)));
+            if (wy <= 0.f) continue;
+            total_weight += wy;
+
+            const int sy = std::clamp(iy, 0, max_y);
+            const uint8_t* row = source.data + size_t(sy) * row_stride;
+            if (interior_x)
+            {
+                for (int x = 0; x < width; ++x)
+                {
+                    const Column& col = cols[x];
+                    const float* w = all_weights + col.offset;
+                    float sum = 0.f;
+                    if (col.count == 2)
+                        sum = w[0] * float(row[col.begin]) + w[1] * float(row[col.begin + 1]);
+                    else
+                        for (int k = 0; k < col.count; ++k)
+                            sum += w[k] * float(row[col.begin + k]);
+                    acc[x] += wy * sum;
+                }
+            }
+            else
+            {
+                for (int x = 0; x < width; ++x)
+                {
+                    const Column& col = cols[x];
+                    const int* idx = all_indices + col.offset;
+                    const float* w = all_weights + col.offset;
+                    float sum = 0.f;
+                    for (int k = 0; k < col.count; ++k)
+                        sum += w[k] * float(row[idx[k]]);
+                    acc[x] += wy * sum;
+                }
+            }
+        }
+
+        uint8_t* out = destination.row(y);
+        const float inv_total = total_weight > 0.f ? 1.f / total_weight : 0.f;
+        for (int x = 0; x < width; ++x)
+            out[x] = saturate_u8(acc[x] * inv_total * cols[x].inv_weight);
+    }
+}
+
 bool resize_area_to_float(const ImageView& source, float* destination, int width, int height,
                           float scale, float bias)
 {

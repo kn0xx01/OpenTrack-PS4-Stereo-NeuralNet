@@ -59,6 +59,24 @@ struct ImageView
 
     int row_bytes() const { return stride != 0 ? stride : width * channels * channel_size; }
 
+    // Non-owning sub-rectangle. Always materializes stride from row_bytes() so
+    // cropping a packed frame (stride == 0) preserves the parent row pitch
+    // instead of shrinking row_bytes() to the narrower crop width.
+    ImageView subview(int x, int y, int sub_width, int sub_height) const
+    {
+        if (!valid() || x < 0 || y < 0 || sub_width <= 0 || sub_height <= 0
+            || x + sub_width > width || y + sub_height > height)
+            return {};
+
+        ImageView view = *this;
+        const int pitch = row_bytes();
+        view.data = data + size_t(y) * size_t(pitch) + size_t(x) * size_t(channels) * size_t(channel_size);
+        view.width = sub_width;
+        view.height = sub_height;
+        view.stride = pitch;
+        return view;
+    }
+
     bool valid() const
     {
         if (data == nullptr || width <= 1 || height <= 1 || channels <= 0 || channel_size <= 0) return false;
@@ -96,6 +114,12 @@ GrayConversion to_gray(const ImageView& source, GrayImage& destination);
 // Area averaged downscale (matching OpenCV's INTER_AREA for shrinking) and
 // bilinear upscale. Output is allocated by this function.
 void resize_area(const ImageView& source, GrayImage& destination, int width, int height);
+
+// Continuous floating-point ROI area filter (shrinking) or bilinear sample
+// (upscaling) with border replication for regions extending past the image
+// edges. Eliminates integer crop-origin and patch-size quantization jitter.
+void resize_area_roi(const ImageView& source, float x0, float y0, float roi_w, float roi_h,
+                     GrayImage& destination, int width, int height);
 
 // Area averaged downscale (or bilinear upscale) directly into a caller-owned
 // float buffer, applying `pixel * scale + bias` without an intermediate 8-bit
