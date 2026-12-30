@@ -119,12 +119,13 @@ private:
     void capture_loop();
     QLabel* ensure_preview(QFrame* frame);
     bool ensure_eye_models(int eye_index, int threads, QString& error);
-    void update_eye(int eye_index, const ImageView& image);
+    void update_eye(int eye_index, const ImageView& image,
+                    const std::optional<BoundingBoxF>& epipolar_hint = std::nullopt);
     void note_network_error(EyeTrack& eye, const std::string& error);
     void record_inference(EyeTrack& eye, bool answered, const std::string& error);
     QString network_error_message(const EyeTrack& eye) const;
     bool crop_eye(const ImageView& eye, ImageView& working, int crop[4]);
-    PoseEuler publish_pose(const FusedPose& fused, float dt_s, bool monocular);
+    PoseEuler publish_pose(const FusedPose& fused, float dt_s, bool monocular, float rot_uncertainty_deg = 0.f);
     // No fused pose this frame. Returns true when a pose was written, which
     // happens only once the idle hold has started easing to the centre.
     bool publish_lost(float dt_s, PoseEuler& published);

@@ -385,11 +385,9 @@ bool Tracker::crop_eye(const ImageView& eye, ImageView& working, int crop_box[4]
     // The working image is the 4:3 view itself, not a smaller copy of it: both
     // networks rescale their own input, so an intermediate image only cost a
     // full pass over the frame and resampled the same pixels twice.
-    ImageView crop = eye;
-    crop.data = eye.data + size_t(y) * size_t(eye.row_bytes())
-        + size_t(x) * size_t(eye.channels) * size_t(eye.channel_size);
-    crop.width = width;
-    crop.height = height;
+    // subview() materializes stride from eye.row_bytes() so packed monocular
+    // frames (stride == 0) keep their full row pitch after cropping.
+    const ImageView crop = eye.subview(x, y, width, height);
     if (!crop.valid()) return false;
 
     working = crop;
@@ -437,7 +435,7 @@ QString Tracker::network_error_message(const EyeTrack& eye) const
         : tr("The neural network failed: %1").arg(error);
 }
 
-void Tracker::update_eye(int eye_index, const ImageView& image)
+void Tracker::update_eye(int eye_index, const ImageView& image, const std::optional<BoundingBoxF>& epipolar_hint)
 {
     EyeTrack& eye = eyes_[eye_index];
     HeadLocalizer& localizer = localizers_[eye_index];
@@ -463,10 +461,15 @@ void Tracker::update_eye(int eye_index, const ImageView& image)
     if (!eye.roi)
     {
         // Nothing to steer a patch with, so this is the one place the localizer
-        // hands out a box.
+        // hands out a box. When the other stereo eye is locked, alternate
+        // between a 2x smart-zoom epipolar search window (double face resolution
+        // for fast recovery after extreme turns) and a full-frame search.
         float score = 0.f;
         BoundingBoxF box;
-        localized = localizer.run(image, score, box, model_error);
+        if (epipolar_hint && (eye.frames_since_localization % 2) == 0)
+            localized = localizer.run_roi(image, *epipolar_hint, score, box, model_error);
+        else
+            localized = localizer.run(image, score, box, model_error);
         if (localized)
         {
             eye.frames_since_localization = eye_index == 1 ? thresholds_.relocalize_frames / 2 : 0;
@@ -630,13 +633,14 @@ void Tracker::update_eye(int eye_index, const ImageView& image)
         eye.localizer_roi.reset();
 }
 
-PoseEuler Tracker::publish_pose(const FusedPose& fused_input, float dt_s, bool monocular)
+PoseEuler Tracker::publish_pose(const FusedPose& fused_input, float dt_s, bool monocular, float rot_uncertainty_deg)
 {
     FusedPose fused;
     {
         QMutexLocker lock(&smooth_mutex_);
         PoseFilterSettings filter_settings;
         filter_settings.smoothing = float(smoothing_);
+        filter_settings.measurement_rot_uncertainty_deg = rot_uncertainty_deg;
         if (monocular)
         {
             // Single-eye noise is slightly higher than dual-eye average, so
@@ -648,8 +652,10 @@ PoseEuler Tracker::publish_pose(const FusedPose& fused_input, float dt_s, bool m
         }
         else
         {
-            filter_settings.beta_angular = 0.070f;
+            filter_settings.beta_angular = 0.055f;
+            filter_settings.beta_linear = 0.015f;
             filter_settings.max_angular_speed_deg_s = 450.f;
+            filter_settings.max_linear_speed_mm_s = 1200.f;
         }
         fused = filter_.update(fused_input, dt_s, filter_settings);
     }
@@ -878,6 +884,7 @@ void Tracker::capture_loop()
     bool right_done = false;
     bool right_quit = false;
     ImageView right_crop_job{};
+    std::optional<BoundingBoxF> right_epipolar_job;
     bool right_needs_gray = false;
     GrayConversion right_gray_status = GrayConversion::Ok;
 
@@ -885,12 +892,14 @@ void Tracker::capture_loop()
         for (;;)
         {
             ImageView crop_view;
+            std::optional<BoundingBoxF> epipolar_hint;
             bool needs_gray = false;
             {
                 std::unique_lock<std::mutex> lock(right_mutex);
                 right_cv.wait(lock, [&] { return right_start || right_quit; });
                 if (right_quit) return;
                 crop_view = right_crop_job;
+                epipolar_hint = right_epipolar_job;
                 needs_gray = right_needs_gray;
                 right_start = false;
             }
@@ -904,7 +913,7 @@ void Tracker::capture_loop()
             else
                 eye_views_[1] = crop_view;
 
-            if (status == GrayConversion::Ok) update_eye(1, eye_views_[1]);
+            if (status == GrayConversion::Ok) update_eye(1, eye_views_[1], epipolar_hint);
 
             {
                 std::lock_guard<std::mutex> lock(right_mutex);
@@ -1177,10 +1186,30 @@ void Tracker::capture_loop()
                                                        : make_intrinsics(eye_fov_deg_, crop_rect_[eye][2],
                                                                          crop_rect_[eye][3]);
 
+            // Cross-eye epipolar smart-zoom hints: when one eye lost its box
+            // while the other eye is actively tracking, project the active 3D
+            // head estimate into the lost eye to guide a 2x zoomed localizer pass.
+            std::optional<BoundingBoxF> epipolar_hint[2];
+            if (!eyes_[0].roi && eyes_[1].held.valid && baseline_mm_ > 1.f)
+            {
+                BoundingBoxF hint;
+                if (predict_other_eye_search_roi(eyes_[1].held, intrinsics_[1], intrinsics_[0], baseline_mm_, false,
+                                                 hint))
+                    epipolar_hint[0] = hint;
+            }
+            if (!eyes_[1].roi && eyes_[0].held.valid && baseline_mm_ > 1.f)
+            {
+                BoundingBoxF hint;
+                if (predict_other_eye_search_roi(eyes_[0].held, intrinsics_[0], intrinsics_[1], baseline_mm_, true,
+                                                 hint))
+                    epipolar_hint[1] = hint;
+            }
+
             // Dispatch right eye to helper thread while running left eye here.
             {
                 std::lock_guard<std::mutex> lock(right_mutex);
                 right_crop_job = raw_crops[1];
+                right_epipolar_job = epipolar_hint[1];
                 right_needs_gray = needs_gray;
                 right_done = false;
                 right_start = true;
@@ -1196,7 +1225,7 @@ void Tracker::capture_loop()
             else
                 eye_views_[0] = raw_crops[0];
 
-            if (left_gray_status == GrayConversion::Ok) update_eye(0, eye_views_[0]);
+            if (left_gray_status == GrayConversion::Ok) update_eye(0, eye_views_[0], epipolar_hint[0]);
 
             GrayConversion right_status = GrayConversion::Ok;
             {
@@ -1254,7 +1283,7 @@ void Tracker::capture_loop()
         bool published_now = false;
         if (fused_ok)
         {
-            published = publish_pose(fused, float(dt), feed.monocular);
+            published = publish_pose(fused, float(dt), feed.monocular, diagnostics.rot_uncertainty_deg);
             published_now = true;
         }
         else
