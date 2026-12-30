@@ -9,13 +9,13 @@
 Traditional webcam head trackers estimate forward/back depth (`TZ`) solely from apparent head size, assuming every user's head is a fixed 200 mm across. **PS4 Stereo NeuralNet** uses both lenses of the PlayStation 4 Camera (`2560×800 @ 60 fps` side-by-side) to run OpenTrack's `head-localizer.onnx` and `head-pose-*.onnx` in parallel on both eyes, triangulate real metric distance from stereo disparity (`Z = f · B / d`), and blend it smoothly with head-size depth and confidence-weighted quaternion slerp rotation.
 
 ### Key Capabilities
-* **Dual-Eye Stereo Fusion:** Parallel left/right inference, disparity-based depth triangulation, cross-eye residual diagnostics, smooth `8°–15°` rotation-agreement ramp, and automatic eye-order swap recovery.
+* **Dual-Eye Precision-Weighted Stereo Fusion:** Parallel left/right inference using the pose model's own per-frame uncertainty tensors (`rotaxis_scales_tril` and `pos_size_scales_tril`) for inverse-variance weighting, disparity-based depth triangulation, cross-eye epipolar 2× smart-zoom recovery, low-light adaptive localizer lift, continuous subpixel patch cropping, and automatic eye-order swap recovery.
 * **Auto / Stereo / Monocular Input Modes:**
   * **Auto (Stereo SBS / Single Camera)** *(default)* — automatically runs dual-eye stereo on wide side-by-side feeds (aspect ≥ 2.4:1 or PSCam4Win Side-by-side) and switches cleanly to single-eye monocular tracking on PSCam4Win single-lens feeds or **any regular webcam**.
   * **Stereo (Dual-Eye)** — always splits the incoming composite into two eyes (Side-by-side or Over-under).
   * **Monocular (Single / Left Eye)** — runs single-eye tracking at half CPU cost on a regular webcam, PSCam4Win single-eye view, or by extracting the Left Eye zero-copy directly out of a `2560×800` SBS feed without changing PSCam4Win.
 * **Baked-In PS4 Camera Calibration:** Ships with measured checkerboard stereo & single-lens intrinsics for `2560×800` and `1280×400` PS4 Camera modes (zero manual calibration required out of the box), while automatically using the configured `Eye FOV` for non-PS4 webcams.
-* **Adaptive Two-Pole One-Euro Filter & Built-In Centering:** Low rest tremor with crisp motion response and quaternion-relative centering (OpenTrack's global filter can be turned down or off).
+* **Adaptive Two-Pole One-Euro Filter with Uncertainty Spike Damping & Built-In Centering:** Low rest tremor with crisp motion response, self-calibrating attenuation on high-uncertainty blur/occlusion frames (zero lag penalty on crisp frames), and quaternion-relative centering (OpenTrack's global filter can be turned down or off).
 * **Drop-In Native DLL:** No OpenCV dependency and no ONNX Runtime import library — dynamically loads the `onnxruntime.dll` and `head-*.onnx` models already shipped with OpenTrack 2026.1.0.
 
 ---
@@ -28,7 +28,7 @@ Traditional webcam head trackers estimate forward/back depth (`TZ`) solely from 
 1. Connect the PS4 Camera to a **USB 3.0** port (rear motherboard I/O recommended, avoid unpowered hubs).
 2. Install and launch **`PSCam4WinTray.exe`** (verify it is running in the system tray before starting OpenTrack).
 3. In the PSCam4Win settings window:
-   * **For full Stereo 6-DoF tracking (recommended):** Set View to **Side-by-side**, resolution **`2560×800 @ 60 fps`** (or `1280×400 @ 60 fps`), and leave **Split into two cameras** unchecked.
+   * **For full Stereo 6-DoF tracking (recommended):** Set View to **Side-by-side**, resolution **`1280×400 @ 120 fps`** *(flagship accuracy & smoothness: `1.16 mm` raw Z std, `0.00 mm` in-game X/Z jitter, `0.01°` max in-game rest step)* or **`1280×400 @ 60 fps`** *(best stereo efficiency at `5.40%` CPU)* or **`2560×800 @ 60 fps`** *(maximum resolution)*, and leave **Split into two cameras** unchecked.
    * **For single-eye / shared webcam use:** You can set PSCam4Win View to **Left eye** / **Right eye** (`1280×800 @ 60 fps`), or enable **Split into two cameras** (`PS4 Camera (Left)` / `PS4 Camera (Right)`). With **Input mode = Auto**, this plugin automatically detects the single-lens feed and runs in monocular mode.
    * **Tip (no PSCam4Win switching needed for OpenTrack):** If you want to test Monocular vs. Stereo inside OpenTrack without touching PSCam4Win, leave PSCam4Win in **Side-by-side (`2560×800`)** and switch **Input mode** to **Monocular (Single / Left Eye)** — the plugin crops the left `1280×800` eye zero-copy and skips the second neural-network pass.
 
@@ -82,20 +82,20 @@ Measured against a `7×9` (`6×8` inner corners, `20 mm` square) checkerboard in
 
 *(Board-size distance read `414 / 606 / 780 mm` across the same hand-held stations, indicating most of the ~4–7% delta was hand positioning angle rather than disparity error.)*
 
-### 3. Live Head-Tracking Steadiness & Range (Cockpit Telemetry)
-Recorded over 1,249 frames (23.5 s) using the FreeTrack 2.0 telemetry harness:
+### 3. Live Multi-Mode CPU & Tracking Accuracy Matrix (Hardware Verified)
+Measured apples-to-apples on **AMD Ryzen 7 7700X (8 cores / 16 threads)** with `head-pose-0.4-big-int8.onnx`, `4 threads`, neck `-150 / 0 / 0 mm`, and `cockpit_tester.py` guided 30-second sweeps (live 6-second process CPU averages for `opentrack.exe + PSCam4WinTray.exe`):
 
-| Metric | Measured Result |
-| --- | --- |
-| **Stillness jitter — Yaw (std / max step)** | **0.099°** (max step `0.02°`) |
-| **Stillness jitter — Pitch (std / max step)** | **0.149°** (max step `0.06°`) |
-| **Stillness jitter — Roll (std)** | **0.027°** |
-| **Stillness jitter — Translation X / Z (std)** | **0.00 mm** / **0.03 mm** |
-| **Tracked Pitch range** | **`−48.2°` to `+66.7°`** |
-| **Tracked Yaw range** | **`−47.1°` to `+57.4°`** |
+| Mode | Combined CPU (16T) | STILL RAW Yaw / Pitch / Roll | STILL RAW X / Z std | Game Stillness (Yaw / Pitch / Z) | Slow / Fast Yaw Jerk (p95) | Best For |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`1280×800 @ 60` Mono** | `3.98%` *(0.64 thr)* | `0.385° / 0.487° / 0.233°` | `1.30 / 4.06 mm` | `0.209° / 0.368° / 0.44 mm` | `0.81°` / `1.12°` | Standard single-eye baseline |
+| **`640×400 @ 120` Mono** | **`4.15%`** *(0.66 thr)* | `0.411° / 0.439° / 0.153°` | `1.01 / 1.70 mm` | `0.264° / 0.145° / 0.02 mm` | `0.45°` / **`0.65°`** | **Lowest CPU + smooth 120 Hz feel** |
+| **`1280×400 @ 60` Stereo** | **`5.40%`** *(0.86 thr)* | `0.276° / 0.360° / 0.163°` | `0.84 / 2.04 mm` | `0.103° / 0.078° / 0.06 mm` | `0.58°` / `1.43°` | **Best Stereo efficiency (+1.25% CPU)** |
+| **`1280×400 @ 120` Stereo** | `10.47%` *(1.68 thr)* | **`0.238° / 0.299° / 0.122°` ★** | **`0.65 / 1.16 mm` ★** | **`0.088° / 0.121° / 0.00 mm` ★** | **`0.33°` / `0.75°` ★** | **Flagship accuracy & smoothness** |
+
+*(At rest with OpenTrack stopped, both `opentrack.exe` and `PSCam4WinTray.exe` use `0.00%` CPU. On `1280×400 @ 120` Stereo with Option B uncertainty spike damping, return-to-center raw yaw std measured `0.175°`, in-game yaw std `0.055°`, yaw drift `+0.02°`, max in-game rest yaw step `0.01°`, and in-game X/Z jitter `0.00 mm`. On `640×400 @ 120` Mono, return-to-center raw yaw std measured `0.266°`, in-game yaw std `0.077°`, and fast-turn raw jerk p95 `0.65°` at `151°/s`.)*
 
 ### 4. Automated Test Suite Verification
-* **Self-test suite:** **628 / 628 checks passed, 0 failures** covering grayscale/stride safety, area resampling, composite splitting, Auto/Stereo/Monocular feed classification, quaternion & pose math, close-range stereo convergence, undistortion round-trip, calibrated disparity, AFK idle-hold easing, and real ONNX model agreement against an independent NumPy/PIL reference on `640×480` and `1280×800` fixtures (box IoU > 0.8, center within 4 px, quaternion dot > 0.98).
+* **Self-test suite:** **672 / 672 checks passed, 0 failures** covering grayscale/stride safety, packed-frame subview cropping, continuous subpixel ROI resampling, low-light localizer lift, epipolar 2× smart-zoom projection, per-frame uncertainty precision-weighted fusion with EMA blend smoothing, uncertainty-aware `PoseFilter` spike damping, Auto/Stereo/Monocular feed classification, quaternion & pose math, close-range stereo convergence, undistortion round-trip, calibrated disparity, AFK idle-hold easing, and real ONNX model agreement against an independent NumPy/PIL reference on `640×480` and `1280×800` fixtures (box IoU > 0.8, center within 4 px, quaternion dot > 0.98).
 * **Dialog smoke test:** Verified `opentrack-tracker-ps4-stereo.dll` loads, constructs, displays, and destroys its Qt 6 settings dialog cleanly.
 
 ---
@@ -103,7 +103,7 @@ Recorded over 1,249 frames (23.5 s) using the FreeTrack 2.0 telemetry harness:
 ## Experimental Status & Known Limitations
 
 Because this is an **experimental stereo concept plugin**, keep the following caveats in mind:
-* **Latest Auto/Monocular switch hardware run pending:** Automated build, unit tests (628 checks), benchmark, and dialog smoke test all pass; live hardware confirmation of the newly added `Input mode` switcher across PS4 SBS, PS4 single-eye, and third-party webcams should be verified on your setup.
+* **Hardware validation status:** Automated build, unit tests (672 checks), dialog smoke test, and live PS4 Camera runs across `640×400@120` Mono, `1280×800@60` Mono, `1280×400@60` Stereo, `1280×400@120` Stereo, and `2560×800@60` Stereo have all been verified on Windows 11. Third-party UVC webcam compatibility in Auto/Monocular mode should still be confirmed on your specific webcam model.
 * **No hardware exposure timestamps:** OpenTrack's `video::impl::camera` interface provides no capture timestamp or cancellable `get_frame()`, so processing cadence cannot measure driver-queue age.
 * **Monocular depth is approximate:** When running on a single camera (or when one eye drops out), depth falls back to the apparent head-size cue (fixed 200 mm head reference) scaled by your configured `Eye FOV`. For non-PS4 webcams, set **Advanced → Eye FOV (diag)** to your webcam's diagonal FOV (typically `60°–78°`) for accurate translation scaling.
 * **Windows x64 / OpenTrack 2026.1.0 ABI:** The prebuilt DLL targets OpenTrack 2026.1.0 (64-bit, Qt 6, ONNX Runtime ≥ 1.23). Other OpenTrack versions require rebuilding from source.

@@ -1,1 +1,1 @@
-65f78bce93f34a3bdf72f513057ae43b07b7bb88a465346d745cf09355c0bce4 *bin/opentrack-tracker-ps4-stereo.dll
+fc08c299766b9f9a6d5b6b5c429dae19d4349add1d652fed1b8d3c05dbfee6f6 *bin/opentrack-tracker-ps4-stereo.dll
